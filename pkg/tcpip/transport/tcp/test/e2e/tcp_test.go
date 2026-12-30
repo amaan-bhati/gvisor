@@ -3947,6 +3947,52 @@ func TestZeroWindowSend(t *testing.T) {
 	})
 }
 
+// TestRetransmitTrimsHeadSegmentToWindow checks that when the retransmit timer
+// fires, the first unacknowledged segment is trimmed to the receiver's window
+// even if that window is smaller than both the segment and the MSS. If it isn't,
+// no later retransmit timeout sends it either, and the connection stalls.
+func TestRetransmitTrimsHeadSegmentToWindow(t *testing.T) {
+	clock := faketime.NewManualClock()
+	// A small MTU keeps 3 full segments within the initial receive window.
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: 1500, Clock: clock})
+	defer c.Cleanup()
+
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+
+	mss := int(c.MSSWithoutOptions())
+	data := make([]byte, 3*mss)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	for i := 0; i < 3; i++ {
+		c.ReceiveAndCheckPacket(data, i*mss, mss)
+	}
+
+	// Acknowledge the first segment and advertise a window smaller than one
+	// MSS, so that only part of the second segment fits.
+	window := mss / 2
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1),
+		AckNum:  c.IRS.Add(1 + seqnum.Size(mss)),
+		RcvWnd:  seqnum.Size(window),
+	})
+
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	clock.Advance(info.RTO)
+
+	// The part of the second segment that fits in the window is resent.
+	c.ReceiveAndCheckPacket(data, mss, window)
+}
+
 func TestScaledWindowConnect(t *testing.T) {
 	// This test ensures that window scaling is used when the peer
 	// does advertise it and connection is established with Connect().

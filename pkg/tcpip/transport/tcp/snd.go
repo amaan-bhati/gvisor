@@ -994,6 +994,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 			case available >= s.MaxPayloadSize:
 				// OK to send, at least 1 MSS sized segment fits
 				// in the receiver's advertised window.
+			case !newData && seg.sequenceNumber == s.SndUna:
+				// OK to send the part of the first unacknowledged
+				// segment that fits. Deferring it to the retransmit
+				// timer would defer it forever, because the timer
+				// resends through here as well. Like Linux, trim the
+				// retransmission to the receiver's window.
+				//
+				// ref: net/ipv4/tcp_output.c::__tcp_retransmit_skb()
 			default:
 				return false
 			}
