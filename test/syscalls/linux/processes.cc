@@ -18,6 +18,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -167,6 +168,77 @@ void setsidWithSharedSignalHandlersSibling() {
 
 // Regression test: setsid(2) must not deadlock when it orphans a process group
 // that still contains a thread group sharing the caller's signal handlers.
+// Linux's MAX_PID_NS_LEVEL: PID namespaces nest at most this many levels
+// below the root PID namespace.
+constexpr int kMaxPIDNamespaceLevel = 32;
+
+// Returns the nesting level of the caller's PID namespace (0 for the root),
+// from the number of IDs on the NSpid line of /proc/self/status.
+int CurrentPIDNamespaceLevel() {
+  FILE* f = fopen("/proc/self/status", "r");
+  TEST_PCHECK(f != nullptr);
+  char line[256];
+  int level = -1;
+  while (fgets(line, sizeof(line), f) != nullptr) {
+    if (strncmp(line, "NSpid:", 6) == 0) {
+      for (char* tok = strtok(line + 6, " \t\n"); tok != nullptr;
+           tok = strtok(nullptr, " \t\n")) {
+        level++;
+      }
+      break;
+    }
+  }
+  fclose(f);
+  TEST_CHECK(level >= 0);
+  return level;
+}
+
+// Nests PID namespaces with unshare(CLONE_NEWPID) and fork() until unshare
+// fails. Each process exits with the exit status of its child. The last one
+// exits with the number of namespaces it created if unshare failed with
+// ENOSPC, or with 255 on any other error.
+void NestPIDNamespacesUntilFailure() {
+  for (int created = 0;; created++) {
+    if (unshare(CLONE_NEWPID) != 0) {
+      _exit(errno == ENOSPC ? created : 255);
+    }
+    pid_t pid = fork();
+    TEST_PCHECK(pid >= 0);
+    if (pid != 0) {
+      int status;
+      TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+      _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 255);
+    }
+  }
+}
+
+TEST(Processes, PIDNamespaceNestingLimit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  pid_t pid = fork();
+  if (pid == 0) {
+    int level = CurrentPIDNamespaceLevel();
+    TEST_CHECK(level <= kMaxPIDNamespaceLevel);
+    pid_t child = fork();
+    TEST_PCHECK(child >= 0);
+    if (child == 0) {
+      NestPIDNamespacesUntilFailure();
+    }
+    int status;
+    TEST_PCHECK(RetryEINTR(waitpid)(child, &status, 0) == child);
+    // Expect exactly the levels left below the limit, then ENOSPC.
+    TEST_CHECK(WIFEXITED(status));
+    TEST_CHECK(WEXITSTATUS(status) == kMaxPIDNamespaceLevel - level);
+    _exit(0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "status " << status;
+}
+
 TEST(Processes, SetsidOrphansSharedSignalHandlers) {
   pid_t a = fork();
   if (a == 0) {
